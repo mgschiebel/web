@@ -146,3 +146,5 @@ test that shows `pkg/http`/`pkg/html` cannot do it.
 - `caps`/`grants` mirror `http`'s declared capabilities (required to grant to it); `web`'s own
   functions need no host access and take no storage or secrets.
 - Every change: `blood check`, `blood test`, `blood lint` (see `scripts/check.sh`).
+- `purity.config.blood` declares `ignore: ["scripts/"]` (build scripts are not deliverable);
+  `purity .` passes all four rules and must keep passing.
