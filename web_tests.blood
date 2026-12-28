@@ -1,0 +1,53 @@
+/// Tests for `web.text` and `web.render_page`, including the served path through `pkg/http`.
+namespace web
+
+test "text escapes user data into trusted markup" {
+    assert text("<script>alert('x')</script> & \"q\"").as_str()
+        == "&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt; &amp; &quot;q&quot;"
+    assert text("plain").as_str() == "plain"
+    assert text("").is_empty()
+}
+
+test "render_page emits a document with an escaped title and lang" {
+    let page = render_page("A & B", text("<b>x</b>"), "de")
+    assert page.as_str() == "<!DOCTYPE html>\n<html lang=\"de\">\n<head>\n<meta charset=\"utf-8\">\n<title>A &amp; B</title>\n</head>\n<body>\n&lt;b&gt;x&lt;/b&gt;</body>\n</html>"
+}
+
+test "render_page keeps trusted body and head markup" {
+    let body = html.build { b =>
+        b.element("p", [], "hi")
+    }
+    let head = html.build { b =>
+        b.void_element("meta", [("name", "viewport"), ("content", "width=device-width")])
+    }
+    let page = render_page("t", move body, "en", head)
+    assert page.as_str().contains("<meta name=\"viewport\" content=\"width=device-width\">")
+    assert page.as_str().contains("<p>hi</p>")
+}
+
+layer PageApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        http.Response.html(200, render_page("t <x>", text("<b>body</b>")))
+    }
+}
+
+test "pkg/http serves the page without a socket" {
+    provide { PageApp, http.Call.Loopback } {
+        let resp = http.call(.Get, "/")
+        assert resp.status == 200
+        assert resp.content_type == "text/html; charset=utf-8"
+        let body: str = match resp.body {
+            .Text(t) => t,
+            _ => "",
+        }
+        assert body.starts_with("<!DOCTYPE html>")
+        assert body.contains("<title>t &lt;x&gt;</title>")
+        assert body.contains("&lt;b&gt;body&lt;/b&gt;")
+        assert !body.contains("<b>body</b>")
+    }
+}

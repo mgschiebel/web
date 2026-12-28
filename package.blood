@@ -1,0 +1,17 @@
+Package {
+    name: "web"
+    version: "0.1.0"
+    toolchain: "0.0.25"
+    // Library only: no programs. The caps only cover the `http` dep's grants; these
+    // functions need no host access themselves.
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "html", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

@@ -1,0 +1,30 @@
+/// Server-side page composition over the official `pkg/html` escaper.
+/// Escaping is never reimplemented here: [`html.escape_text`] and the sealed
+/// [`html.Html`] type are the only way text becomes markup.
+namespace web
+
+/// Escapes `s` for HTML text and returns trusted markup for it.
+pub fn text(s: str) -> html.Html {
+    html.Html.raw_trusted(html.escape_text(s))
+}
+
+/// A complete HTML document: `head` is extra head markup (trusted), `body` the content.
+/// `title` and `lang` are escaped; pass `html.Html` for anything trusted.
+pub fn render_page(
+    title: str,
+    move body: html.Html,
+    lang: str = "en",
+    head: html.Html = html.Html.empty(),
+) -> html.Html {
+    html"""
+        <!DOCTYPE html>
+        <html lang="$lang">
+        <head>
+        <meta charset="utf-8">
+        <title>$title</title>
+        $head</head>
+        <body>
+        $body</body>
+        </html>
+        """
+}
