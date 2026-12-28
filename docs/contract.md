@@ -112,6 +112,17 @@ Usage: the consumer's official crypto generates challenge/id entropy and impleme
 single use, purpose and expiry. Magic links use the same lifecycle: `Challenge.data` carries the
 claims, the token is the caller's signed payload.
 
+## Integration (`integration_tests.blood`)
+
+One `http.App` layer driven by `http.call` with no socket, composing all three modules:
+
+- `GET /login` saves a visitor session, sets its cookie and stores a `"magic-link"` challenge.
+- A failing form answers `422` JSON from `web.form` and consumes nothing; the challenge still works.
+- The same challenge then signs in once (`302` + `Location`/refreshed `Set-Cookie`), and the
+  session payload changes in the provided `Store`.
+- A replay answers `422` with `"code":"challenge"` (single use), and a live challenge without a
+  session cookie answers `422` with `"code":"session"`.
+
 ## Not planned
 
 Second router, second SSE writer, own cookie jar, template language, own HTML escaping, key

@@ -1,0 +1,122 @@
+/// End-to-end loopback integration: form validation, session cookie and one-time auth challenge
+/// through one `http.App` layer, driven by `http.call` with no socket.
+namespace web
+
+priv const FLOW_NOW: u64 = 1000
+
+priv fn body_text(move resp: http.Response) -> str {
+    match resp.body {
+        .Text(t) => t,
+        _ => "",
+    }
+}
+
+priv fn reject(code: str, message: str) -> http.Response {
+    let errors = form.Errors.new()
+    errors.add(Option.Some(form.FieldError { field: "login", code: code.clone(), message: message.clone() }))
+    errors.response()
+}
+
+/// Issues a magic-link challenge and a visitor session, and offers the sign-in form.
+priv fn login_page() -> http.Response needs { session.Store, auth.ChallengeStore } {
+    let config = session.CookieConfig {}
+    session.Store.save(session.Session.new("s1", "guest", FLOW_NOW, 600))
+    auth.ChallengeStore.put(auth.Challenge.new("c1", "magic-link", "code=42", FLOW_NOW, 300))
+    let page = html.build { b =>
+        b.open("form", [("method", "post"), ("action", "/login")])
+        b.void_element("input", [("type", "hidden"), ("name", "challenge"), ("value", "c1")])
+        b.void_element("input", [("type", "email"), ("name", "email")])
+        b.void_element("input", [("name", "plan"), ("value", "pro")])
+        b.close("form")
+    }
+    let answer = http.Response.html(200, render_page("Sign in", move page))
+    answer.with_header("Set-Cookie", config.set_cookie("s1", Option.Some(600)) ?? "")
+}
+
+/// Validates the form, then consumes the challenge once and refreshes the session cookie.
+priv fn sign_in(mut req: http.Request) -> http.Response needs { session.Store, auth.ChallengeStore } {
+    let raw = try {
+        std.text.from_utf8_slice(http.Request.body_bytes(req))?
+    } catch {
+        std.Malformed { at: _ } => return reject("body", "Body is not valid UTF-8"),
+    }
+    let pairs = http.Form.parse(raw)
+    let errors = form.Errors.new()
+    errors.add(form.required(pairs, "email", "Email is required"))
+    errors.add(form.one_of(pairs, "plan", ["free", "pro"], "Choose a plan"))
+    if !errors.is_empty() { return errors.response() }
+
+    let challenge: Option<auth.Challenge> = match http.Form.get_cloned(pairs, "challenge") {
+        Option.None => Option.None,
+        Option.Some(id) => auth.take_challenge(id, "magic-link", FLOW_NOW),
+    }
+    if challenge is .None { return reject("challenge", "Sign-in link expired") }
+
+    let config = session.CookieConfig {}
+    let session_id = session.CookieConfig.read(config, http.Request.header(req, "Cookie") ?? "")
+    let found: Option<session.Session> = match session_id {
+        Option.None => Option.None,
+        Option.Some(id) => session.Store.load(id, FLOW_NOW),
+    }
+    match found {
+        Option.None => reject("session", "Sign in again"),
+        Option.Some(s) => {
+            session.Store.save(session.Session.new(s.id.clone(), "logged-in", FLOW_NOW, 600))
+            let answer = http.Response.text(302, "Signed in\n")
+            let located = answer.with_header("Location", "/")
+            located.with_header("Set-Cookie", config.set_cookie(s.id, Option.Some(600)) ?? "")
+        },
+    }
+}
+
+layer Demo: http.App needs { session.Store, auth.ChallengeStore } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/login", 0)?
+        b.add(.Post, "/login", 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if req.route_id == 1 { return sign_in(mut req) }
+        login_page()
+    }
+}
+
+test "sign-in: validation, one-time challenge, session cookie across requests" {
+    provide { Demo, session.MemStore, auth.MemChallenges, http.Call.Loopback } {
+        let page = http.call(.Get, "/login")
+        assert page.status == 200
+        assert page.content_type == "text/html; charset=utf-8"
+        assert page.headers.contains("Set-Cookie: sid=s1; Path=/; Max-Age=600")
+        assert body_text(page.clone()).contains("value=\"c1\"")
+
+        // A failing form answers 422 and does not consume the challenge.
+        let bad = http.call(.Post, "/login", "Cookie: sid=s1\r\n", "challenge=c1&email=&plan=max")
+        assert bad.status == 422
+        assert bad.content_type == "application/json"
+        let bad_body = body_text(bad)
+        assert bad_body.contains("\"code\":\"required\"")
+        assert bad_body.contains("\"code\":\"not_allowed\"")
+
+        let good = http.call(.Post, "/login", "Cookie: sid=s1\r\n", "challenge=c1&email=ada%40example.com&plan=pro")
+        assert good.status == 302
+        assert good.headers.contains("Location: /")
+        assert good.headers.contains("Set-Cookie: sid=s1; Path=/; Max-Age=600")
+        if session.Store.load("s1", FLOW_NOW) is .Some(s) {
+            assert s.data == "logged-in"
+        } else {
+            assert false
+        }
+
+        // The challenge is single use: a replay is refused even with a live session.
+        let replay = http.call(.Post, "/login", "Cookie: sid=s1\r\n", "challenge=c1&email=ada%40example.com&plan=pro")
+        assert replay.status == 422
+        assert body_text(replay).contains("\"code\":\"challenge\"")
+
+        // A live challenge with no session cookie is refused on the session.
+        auth.ChallengeStore.put(auth.Challenge.new("c2", "magic-link", "code=7", FLOW_NOW, 300))
+        let no_session = http.call(.Post, "/login", "", "challenge=c2&email=ada%40example.com&plan=pro")
+        assert no_session.status == 422
+        assert body_text(no_session).contains("\"code\":\"session\"")
+    }
+}
