@@ -1,0 +1,80 @@
+/// Form validation and error shaping over `http.Form.parse`'s decoded fields.
+/// Parsing, decoding and cookies stay in `pkg/http`; this only checks values and shapes a 422.
+namespace web.form
+
+/// One rejected field: `code` is the stable machine value, `message` the caller's UI text.
+@derive(std.Json, Eq, Show)
+pub struct FieldError {
+    pub field: str
+    pub code: str
+    pub message: str
+}
+
+/// Every rejection for one submission, in the order added.
+@derive(std.Json, Eq, Show)
+pub struct Errors {
+    items: Vec<FieldError>
+}
+
+@derive(std.Json)
+priv struct ErrorsBody {
+    errors: Vec<FieldError>
+}
+
+pub fn Errors.new() -> Errors {
+    Errors { items: Vec.new() }
+}
+
+/// Adds `maybe` when it holds an error; a passing check is a no-op.
+pub fn Errors.add(mut e: Errors, move maybe: Option<FieldError>) {
+    if maybe is .Some(err) { e.items.push(err) }
+}
+
+pub fn Errors.is_empty(e: Errors) -> bool {
+    e.items.is_empty()
+}
+
+pub fn Errors.len(e: Errors) -> u64 {
+    e.items.len()
+}
+
+/// The collected errors, for rendering into a page by the caller.
+pub fn Errors.items(e: Errors) -> [FieldError] {
+    e.items
+}
+
+/// `422 Unprocessable Content` as `{"errors":[{field, code, message}...]}`.
+pub fn Errors.response(move e: Errors) -> http.Response {
+    http.Response.json(422, ErrorsBody { errors: e.items })
+}
+
+priv fn rejection(field: str, code: str, message: str) -> FieldError {
+    FieldError { field: field.clone(), code: code.clone(), message: message.clone() }
+}
+
+/// The field is absent or blank.
+pub fn required(pairs: [(str, str)], field: str, message: str) -> Option<FieldError> {
+    match http.Form.get_view(pairs, field) {
+        Option.None => Option.Some(rejection(field, "required", message)),
+        Option.Some(v) => if v.trim().is_empty() { Option.Some(rejection(field, "required", message)) } else { Option.None },
+    }
+}
+
+/// The field, when present, has more than `max` Unicode scalar values.
+pub fn max_chars(pairs: [(str, str)], field: str, max: u64, message: str) -> Option<FieldError> {
+    let v = http.Form.get_view(pairs, field) ?? { return Option.None }
+    let n: u64 = 0
+    for _c: u32 in v.chars() {
+        n += 1
+    }
+    if n > max { Option.Some(rejection(field, "too_long", message)) } else { Option.None }
+}
+
+/// The field is absent or not one of `allowed`.
+pub fn one_of(pairs: [(str, str)], field: str, allowed: [str], message: str) -> Option<FieldError> {
+    let v = http.Form.get_view(pairs, field) ?? { return Option.Some(rejection(field, "not_allowed", message)) }
+    for a in allowed {
+        if a == v { return Option.None }
+    }
+    Option.Some(rejection(field, "not_allowed", message))
+}

@@ -1,0 +1,71 @@
+/// Auth *state* helpers: pending challenge bookkeeping (WebAuthn ceremonies, magic links) and
+/// constant-time token comparison. Signatures and keys are the caller's: `web` implements no
+/// crypto and stores no secrets — implement `Signer`/`Verifier` with official Blood packages.
+namespace web.auth
+
+/// A pending one-time challenge: `id` is the opaque token the client echoes (base64url, its own
+/// entropy comes from the caller), `purpose` scopes it to one ceremony, `data` is caller payload
+/// (for example the canonical WebAuthn options or magic-link claims).
+@derive(Eq, Show)
+pub struct Challenge {
+    pub id: str
+    pub purpose: str
+    pub data: str
+    pub expires_at: u64
+}
+
+/// A challenge made at epoch second `now` that lives `ttl` seconds; `now + ttl` saturates.
+pub fn Challenge.new(move id: str, move purpose: str, move data: str, now: u64, ttl: u64) -> Challenge {
+    Challenge { id, purpose, data, expires_at: std.u64.checked_add(now, ttl) ?? std.u64.MAX }
+}
+
+pub fn Challenge.expired(c: Challenge, now: u64) -> bool {
+    now >= c.expires_at
+}
+
+/// Pending challenges. `take` must remove the record: a challenge is single use.
+pub service ChallengeStore {
+    fn take(id: view str) -> Option<Challenge>
+    fn put(challenge: Challenge)
+}
+
+/// The caller's signature over an opaque payload (web never sees or holds a key).
+pub service Signer {
+    fn sign(payload: view str) -> str
+}
+
+/// The caller's signature check (web never sees or holds a key).
+pub service Verifier {
+    fn verify(payload: view str, signature: view str) -> bool
+}
+
+/// Takes `id` once, and returns it only when `purpose` matches and it has not expired.
+pub fn take_challenge(id: view str, purpose: str, now: u64) -> Option<Challenge> needs { ChallengeStore } {
+    match ChallengeStore.take(id) {
+        Option.None => Option.None,
+        Option.Some(c) => if c.purpose == purpose && !c.expired(now) { Option.Some(c) } else { Option.None },
+    }
+}
+
+/// Constant-time comparison of two presented tokens, delegated to `std.crypto.ct_eq`.
+pub fn token_eq(a: view str, b: view str) -> bool {
+    std.crypto.ct_eq(a, b)
+}
+
+/// In-memory challenge store for tests and fixtures only, with the single-use `take` the
+/// contract requires.
+pub layer MemChallenges: ChallengeStore {
+    let rows: std.sync.Shared<std.sync.Mutex<Map<str, Challenge>>>
+        = std.sync.Shared.new_mutex<Map<str, Challenge>>(Map.new<str, Challenge>())
+
+    fn take(id: view str) -> Option<Challenge> {
+        std.sync.Shared.with_mutex(rows, { mut rows =>
+            rows.remove(id.to_owned())
+        })
+    }
+
+    fn put(challenge: Challenge) {
+        let id = challenge.id.clone()
+        std.sync.Shared.with_mutex(rows, { mut rows => rows.insert(id, challenge.clone()) })
+    }
+}

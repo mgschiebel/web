@@ -1,0 +1,51 @@
+/// Tests for `web.session` records, cookies and the in-memory fixture store.
+namespace web
+
+test "Session.new saturates and expired uses epoch seconds" {
+    let s = session.Session.new("a1", "cart", 100, 60)
+    assert s.id == "a1"
+    assert s.expires_at == 160
+    assert !s.expired(100)
+    assert !s.expired(159)
+    assert s.expired(160)
+    assert session.Session.new("a1", "", u64.MAX - 1, 10).expires_at == u64.MAX
+}
+
+test "CookieConfig reads, sets and clears the session cookie" {
+    let c = session.CookieConfig {}
+    assert c.read("a=1; sid=a1; b=2") == Option.Some("a1")
+    assert c.read("a=1") is .None
+
+    let set = c.set_cookie("a1", Option.Some(60)) ?? ""
+    assert set == "sid=a1; Path=/; Max-Age=60; SameSite=Lax; Secure; HttpOnly"
+    assert (c.clear_cookie() ?? "") == "sid=; Path=/; Max-Age=0; SameSite=Lax; Secure; HttpOnly"
+
+    // An id that is not cookie-safe is refused, never injected into the header.
+    assert c.set_cookie("a1; evil=1", Option.None) is .None
+    let lax = session.CookieConfig { secure: false, http_only: false, same_site: http.SameSite.Strict }
+    assert (lax.set_cookie("a1", Option.None) ?? "") == "sid=a1; Path=/; SameSite=Strict"
+}
+
+test "MemStore saves, loads, deletes and drops expired rows" {
+    provide { session.MemStore } {
+        assert session.Store.load("a1", 100) is .None
+        session.Store.save(session.Session.new("a1", "cart", 100, 60))
+        if session.Store.load("a1", 159) is .Some(s) {
+            assert s.data == "cart"
+        } else {
+            assert false
+        }
+        assert session.Store.load("a1", 160) is .None
+
+        session.Store.save(session.Session.new("b2", "later", 100, 60))
+        session.Store.delete("b2")
+        assert session.Store.load("b2", 100) is .None
+
+        session.Store.save(session.Session.new("a1", "replaced", 100, 60))
+        if session.Store.load("a1", 100) is .Some(s) {
+            assert s.data == "replaced"
+        } else {
+            assert false
+        }
+    }
+}

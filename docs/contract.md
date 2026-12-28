@@ -10,32 +10,25 @@ The official Blood packages already own the protocol layer, and `web` does not d
 | Concern | Owner | `web`'s role |
 | --- | --- | --- |
 | Escaping, sealed `Html`/`Url`/`Css`, attributes | `pkg/html` | uses them; never escapes by hand |
-| HTTP/1.1+2, routing, `App` service, `Response`, forms decoding, cookies (incl. signed), SSE frames, static files | `pkg/http` | uses them; no second router, cookie jar or SSE writer |
+| HTTP/1.1+2, routing, `App` service, `Response`, form decoding, cookies (incl. signed), SSE frames, static files | `pkg/http` | uses them; no second router, cookie jar or SSE writer |
+| Constant-time compare | `std.crypto.ct_eq` | `web.auth.token_eq` delegates to it |
+| Signatures, keys, WebAuthn verification, TLS | official Blood packages, behind caller-supplied `Signer`/`Verifier` | interfaces only; no keys, no crypto of its own |
+| Session/challenge persistence | the consumer's `Store`/`ChallengeStore` implementation | interfaces only; in-memory fixtures for tests |
 | Application/story logic | consumers (`skaldsaga.*`) | none |
-| Crypto, secrets, TLS | official Blood packages behind caller-supplied interfaces | none |
 
-So `web` is the thin *application-composition* layer above them: page shells, and (later)
-session/auth state helpers that are storage-agnostic and crypto-free.
+So `web` is the thin *application-composition* layer above them: page shells, form validation
+shaping, session and auth **state** helpers.
 
-## Implemented (v0.1.0)
+## v0.1.0 — pages (`namespace web`)
 
 ```blood
-namespace web
-
-/// Escapes `s` for HTML text into trusted markup (delegates to html.escape_text).
-pub fn text(s: str) -> html.Html
-
-/// A whole document. `title` and `lang` are escaped; `head` and `body` are trusted.
-/// `head` carries extra head markup (viewport, description, links, JSON-LD).
-pub fn render_page(
-    title: str,
-    move body: html.Html,
-    lang: str = "en",
-    head: html.Html = html.Html.empty(),
-) -> html.Html
+pub fn text(s: str) -> html.Html                       // html.escape_text into trusted markup
+pub fn render_page(title: str, move body: html.Html,
+                   lang: str = "en", head: html.Html = html.Html.empty()) -> html.Html
 ```
 
-Serving is the consumer's job and stays in `pkg/http`:
+`title`/`lang` are escaped; `head`/`body` are trusted `Html` (viewport, description, links,
+JSON-LD go in `head`). Serving stays in `pkg/http`:
 
 ```blood
 http.Response.html(200, web.render_page(title, move body))
@@ -43,17 +36,87 @@ http.Response.html(200, web.render_page(title, move body))
 provide { MyApp, http.Call.Loopback } { http.call(.Get, "/") }
 ```
 
-## Planned (agree signatures before implementing)
+## v0.2.0 — forms (`namespace web.form`)
 
-- `web.session`: `SessionStore` as a `service` the caller provides (`load(id) -> Option<Session>`,
-  `save(session, ttl)`, `delete(id)`), plus cookie-name/attribute config. Only an in-memory
-  store ships, for tests/fixtures. No storage backend, no crypto.
-- `web.auth`: passkey/WebAuthn and magic-link *state* helpers (challenge bookkeeping, one-time
-  token lifecycle, constant-time compare hooks) that call caller-supplied `Signer`/`Verifier`
-  services. No key storage, no signatures implemented here.
-- `web.form`: validation and error-shaping over `pkg/http`'s decoded form fields; no parser.
-- Rejected until proven needed: a second SSE writer, own cookie jar, own router, templating
-  language, or any HTML escaping implementation.
+```blood
+@derive(std.Json, Eq, Show)
+pub struct FieldError { pub field: str, pub code: str, pub message: str }
+pub struct Errors { /* items */ }
+pub fn Errors.new() -> Errors
+pub fn Errors.add(mut e: Errors, move maybe: Option<FieldError>)   // no-op when passing
+pub fn Errors.is_empty(e: Errors) -> bool
+pub fn Errors.len(e: Errors) -> u64
+pub fn Errors.items(e: Errors) -> [FieldError]                     // for rendering a page
+pub fn Errors.response(move e: Errors) -> http.Response            // 422 JSON {"errors":[...]}
+
+// checks over http.Form.parse output; `code` is stable, `message` is the caller's UI text
+pub fn required(pairs: [(str, str)], field: str, message: str) -> Option<FieldError>   // "required"
+pub fn max_chars(pairs: [(str, str)], field: str, max: u64, message: str) -> Option<FieldError> // "too_long", Unicode scalars
+pub fn one_of(pairs: [(str, str)], field: str, allowed: [str], message: str) -> Option<FieldError> // "not_allowed"
+```
+
+Parsing/decoding stay in `http.Form`; `web.form` only validates decoded values. Messages are
+caller-supplied so UI text (and i18n) lives in the consumer.
+
+## v0.2.0 — sessions (`namespace web.session`)
+
+```blood
+@derive(Eq, Show)
+pub struct Session { pub id: str, pub data: str, pub expires_at: u64 }
+pub fn Session.new(move id: str, move data: str, now: u64, ttl: u64) -> Session  // saturates
+pub fn Session.expired(s: Session, now: u64) -> bool
+
+pub service Store {                       // the caller's storage
+    fn load(id: view str, now: u64) -> Option<Session>
+    fn save(session: Session)
+    fn delete(id: view str)
+}
+
+pub struct CookieConfig {                 // name/path/secure/http_only/same_site
+    pub name: str = "sid", pub path: str = "/", pub secure: bool = true,
+    pub http_only: bool = true, pub same_site: http.SameSite = http.SameSite.Lax
+}
+pub fn CookieConfig.read(c: CookieConfig, header: view str) -> Option<str>
+pub fn CookieConfig.set_cookie(c: CookieConfig, id: view str, max_age: Option<u64>) -> Option<str>
+pub fn CookieConfig.clear_cookie(c: CookieConfig) -> Option<str>
+
+pub layer MemStore: Store                 // tests/fixtures only: in-memory, expiry on load
+```
+
+Clock is caller-supplied epoch seconds; there is no `std.sys.Clock` use. Cookie formatting,
+validation and signing stay in `http.Cookie` (`sign`/`verify` for opaque ids if the consumer
+wants them). `data` is opaque: encrypt or serialize it in the consumer.
+
+## v0.2.0 — auth state (`namespace web.auth`)
+
+```blood
+@derive(Eq, Show)
+pub struct Challenge { pub id: str, pub purpose: str, pub data: str, pub expires_at: u64 }
+pub fn Challenge.new(move id: str, move purpose: str, move data: str, now: u64, ttl: u64) -> Challenge
+pub fn Challenge.expired(c: Challenge, now: u64) -> bool
+
+pub service ChallengeStore { fn take(id: view str) -> Option<Challenge>; fn put(challenge: Challenge) }
+pub fn take_challenge(id: view str, purpose: str, now: u64) -> Option<Challenge> needs { ChallengeStore }
+
+pub service Signer   { fn sign(payload: view str) -> str }
+pub service Verifier { fn verify(payload: view str, signature: view str) -> bool }
+
+pub fn token_eq(a: view str, b: view str) -> bool      // std.crypto.ct_eq
+
+pub layer MemChallenges: ChallengeStore   // tests/fixtures only; `take` removes
+```
+
+Usage: the consumer's official crypto generates challenge/id entropy and implements
+`Signer`/`Verifier`; `web` records the pending challenge (`purpose` scopes one ceremony, e.g.
+`"webauthn.register"`, `"webauthn.authenticate"`, `"magic-link"`), and `take_challenge` enforces
+single use, purpose and expiry. Magic links use the same lifecycle: `Challenge.data` carries the
+claims, the token is the caller's signed payload.
+
+## Not planned
+
+Second router, second SSE writer, own cookie jar, template language, own HTML escaping, key
+storage, signature implementation, storage backends. Add one only with a written reason and a
+test that shows `pkg/http`/`pkg/html` cannot do it.
 
 ## Rules for this repo
 

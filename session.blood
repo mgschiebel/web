@@ -1,0 +1,100 @@
+/// Storage-agnostic session records and cookie handling over `http.Cookie`.
+/// `web` keeps no sessions itself: the caller provides a `Store`, and the in-memory one here
+/// exists for tests and fixtures only. Cookie signing stays in `pkg/http` (`http.Cookie.sign`).
+namespace web.session
+
+/// One session: `id` is the opaque token the cookie carries, `data` the caller's opaque payload.
+@derive(Eq, Show)
+pub struct Session {
+    pub id: str
+    pub data: str
+    /// Epoch seconds after which the session is invalid.
+    pub expires_at: u64
+}
+
+/// The caller's storage: `load` returns `None` for unknown or expired ids.
+pub service Store {
+    fn load(id: view str, now: u64) -> Option<Session>
+    fn save(session: Session)
+    fn delete(id: view str)
+}
+
+/// A session made at epoch second `now` that lives `ttl` seconds; `now + ttl` saturates at
+/// `u64.MAX`, so an oversized ttl never traps.
+pub fn Session.new(move id: str, move data: str, now: u64, ttl: u64) -> Session {
+    Session { id, data, expires_at: std.u64.checked_add(now, ttl) ?? std.u64.MAX }
+}
+
+pub fn Session.expired(s: Session, now: u64) -> bool {
+    now >= s.expires_at
+}
+
+/// Cookie attributes for the session id cookie (`HttpOnly; Secure; SameSite=Lax; Path=/`).
+/// Formatting and validation stay in `http.Cookie`.
+pub struct CookieConfig {
+    pub name: str = "sid"
+    pub path: str = "/"
+    pub secure: bool = true
+    pub http_only: bool = true
+    pub same_site: http.SameSite = http.SameSite.Lax
+}
+
+/// The session id carried by one `Cookie` request header, or `None`.
+pub fn CookieConfig.read(c: CookieConfig, header: view str) -> Option<str> {
+    http.Cookie.get(header, c.name)
+}
+
+/// A `Set-Cookie` value for `id`, or `None` when the id or config is not cookie-safe.
+pub fn CookieConfig.set_cookie(c: CookieConfig, id: view str, max_age: Option<u64>) -> Option<str> {
+    http.Cookie.format(c.name.clone(), id, http.CookieOptions {
+        http_only: c.http_only,
+        secure: c.secure,
+        same_site: c.same_site,
+        path: c.path.clone(),
+        max_age,
+    })
+}
+
+/// A `Set-Cookie` value that deletes the cookie.
+pub fn CookieConfig.clear_cookie(c: CookieConfig) -> Option<str> {
+    http.Cookie.format(c.name.clone(), "", http.CookieOptions {
+        http_only: c.http_only,
+        secure: c.secure,
+        same_site: c.same_site,
+        path: c.path.clone(),
+        max_age: Option.Some(0),
+    })
+}
+
+/// In-memory store for tests and fixtures only: single process, no persistence, and expired
+/// rows are dropped when `load` meets them.
+pub layer MemStore: Store {
+    let rows: std.sync.Shared<std.sync.Mutex<Map<str, Session>>>
+        = std.sync.Shared.new_mutex<Map<str, Session>>(Map.new<str, Session>())
+
+    fn load(id: view str, now: u64) -> Option<Session> {
+        std.sync.Shared.with_mutex(rows, { mut rows =>
+            match rows.get_cloned(id) {
+                Option.None => Option.None,
+                Option.Some(s) => if s.expired(now) {
+                    let _ = rows.remove(id.to_owned())
+                    Option.None
+                } else {
+                    Option.Some(s)
+                },
+            }
+        })
+    }
+
+    fn save(session: Session) {
+        std.sync.Shared.with_mutex(rows, { mut rows =>
+            rows.insert(session.id.clone(), session.clone())
+        })
+    }
+
+    fn delete(id: view str) {
+        std.sync.Shared.with_mutex(rows, { mut rows =>
+            let _ = rows.remove(id.to_owned())
+        })
+    }
+}

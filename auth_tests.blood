@@ -1,0 +1,61 @@
+/// Tests for `web.auth` challenge state, token comparison and the caller-supplied crypto seam.
+namespace web
+
+layer ToySigner: auth.Signer {
+    fn sign(payload: view str) -> str {
+        // Test-only toy, not a signature: proves the seam without any real crypto.
+        let out: str = "toy:"
+        out.push(payload)
+        out
+    }
+}
+
+layer ToyVerifier: auth.Verifier {
+    fn verify(payload: view str, signature: view str) -> bool {
+        signature.starts_with("toy:") && signature[4..signature.len()] == payload
+    }
+}
+
+test "a challenge is single use, purpose-bound and expiring" {
+    provide { auth.MemChallenges } {
+        assert auth.take_challenge("c1", "webauthn.register", 100) is .None
+
+        auth.ChallengeStore.put(auth.Challenge.new("c1", "webauthn.register", "options", 100, 30))
+        if auth.take_challenge("c1", "webauthn.register", 100) is .Some(c) {
+            assert c.data == "options"
+        } else {
+            assert false
+        }
+        assert auth.take_challenge("c1", "webauthn.register", 100) is .None
+
+        auth.ChallengeStore.put(auth.Challenge.new("c2", "webauthn.register", "options", 100, 30))
+        assert auth.take_challenge("c2", "magic-link", 100) is .None
+        assert auth.take_challenge("c2", "webauthn.register", 100) is .None
+
+        auth.ChallengeStore.put(auth.Challenge.new("c3", "magic-link", "claims", 100, 10))
+        assert auth.take_challenge("c3", "magic-link", 110) is .None
+        assert auth.take_challenge("c3", "magic-link", 109) is .None
+    }
+}
+
+test "Challenge.new saturates its expiry" {
+    assert auth.Challenge.new("c", "purpose", "data", 100, 5).expires_at == 105
+    assert auth.Challenge.new("c", "purpose", "data", u64.MAX - 1, 5).expires_at == u64.MAX
+}
+
+test "token_eq compares whole tokens without early exit" {
+    assert auth.token_eq("abc", "abc")
+    assert !auth.token_eq("abc", "abd")
+    assert !auth.token_eq("abc", "ab")
+    assert !auth.token_eq("", "a")
+}
+
+test "signer and verifier are caller-supplied, so web needs no crypto of its own" {
+    provide { ToySigner, ToyVerifier } {
+        let payload = "account-42"
+        let token = auth.Signer.sign(payload)
+        assert token != payload
+        assert auth.Verifier.verify(payload, token)
+        assert !auth.Verifier.verify("account-43", token)
+    }
+}

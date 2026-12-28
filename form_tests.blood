@@ -1,0 +1,70 @@
+/// Tests for `web.form` validation and error shaping.
+namespace web
+
+test "required rejects absent and blank fields" {
+    let pairs = http.Form.parse("email=&name=Ada")
+    assert form.required(pairs, "name", "Name is required") is .None
+    if form.required(pairs, "email", "Email is required") is .Some(err) {
+        assert err.field == "email"
+        assert err.code == "required"
+        assert err.message == "Email is required"
+    } else {
+        assert false
+    }
+    let missing = http.Form.parse("name=Ada")
+    assert form.required(missing, "email", "Email is required") is .Some(_)
+}
+
+test "max_chars counts characters, not bytes" {
+    let pairs = http.Form.parse("bio=%C3%A9%C3%A9%C3%A9")
+    assert http.Form.get_cloned(pairs, "bio") == Option.Some("ééé")
+    assert form.max_chars(pairs, "bio", 3, "too long") is .None
+    if form.max_chars(pairs, "bio", 2, "too long") is .Some(err) {
+        assert err.code == "too_long"
+    } else {
+        assert false
+    }
+    assert form.max_chars(pairs, "absent", 1, "too long") is .None
+}
+
+test "one_of accepts only listed values" {
+    let pairs = http.Form.parse("plan=pro")
+    let allowed = ["free", "pro"]
+    assert form.one_of(pairs, "plan", allowed, "Choose a plan") is .None
+    if form.one_of(pairs, "plan", ["free"], "Choose a plan") is .Some(err) {
+        assert err.code == "not_allowed"
+    } else {
+        assert false
+    }
+    assert form.one_of(pairs, "other", allowed, "Choose a plan") is .Some(_)
+}
+
+test "Errors collects rejections and shapes a 422 JSON body" {
+    let pairs = http.Form.parse("email=&plan=max")
+    let errors = form.Errors.new()
+    assert errors.is_empty()
+    errors.add(form.required(pairs, "email", "Email is required"))
+    errors.add(form.max_chars(pairs, "email", 5, "too long"))
+    errors.add(form.one_of(pairs, "plan", ["free", "pro"], "Choose a plan"))
+    assert !errors.is_empty()
+    assert errors.len() == 2
+    assert errors.items().len() == 2
+
+    let response = errors.response()
+    assert response.status == 422
+    assert response.content_type == "application/json"
+    let body: str = match response.body {
+        .Text(t) => t,
+        _ => "",
+    }
+    assert body.contains(r#"{"field":"email","code":"required","message":"Email is required"}"#)
+    assert body.contains(r#"{"field":"plan","code":"not_allowed","message":"Choose a plan"}"#)
+}
+
+test "a passing form produces no errors and no response body" {
+    let pairs = http.Form.parse("email=ada%40example.com&plan=free")
+    let errors = form.Errors.new()
+    errors.add(form.required(pairs, "email", "Email is required"))
+    errors.add(form.one_of(pairs, "plan", ["free", "pro"], "Choose a plan"))
+    assert errors.is_empty()
+}
