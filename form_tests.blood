@@ -68,3 +68,24 @@ test "a passing form produces no errors and no response body" {
     errors.add(form.one_of(pairs, "plan", ["free", "pro"], "Choose a plan"))
     assert errors.is_empty()
 }
+
+test "required rejects whitespace-only values" {
+    let pairs = http.Form.parse("name=+%09+")
+    assert form.required(pairs, "name", "Name is required") is .Some(_)
+}
+
+test "one_of refuses everything when the allowlist is empty" {
+    let pairs = http.Form.parse("plan=free")
+    let none: [str; 0] = []
+    assert form.one_of(pairs, "plan", none, "Choose a plan") is .Some(_)
+}
+
+test "the first repeated field wins and error order is kept" {
+    let pairs = http.Form.parse("plan=free&plan=pro")
+    assert http.Form.get_cloned(pairs, "plan") == Option.Some("free")
+    let errors = form.Errors.new()
+    errors.add(form.required(pairs, "email", "Email is required"))
+    errors.add(form.one_of(pairs, "plan", ["max"], "Choose a plan"))
+    assert errors.items()[0].field == "email"
+    assert errors.items()[1].field == "plan"
+}

@@ -48,6 +48,7 @@ test "token_eq compares whole tokens without early exit" {
     assert !auth.token_eq("abc", "abd")
     assert !auth.token_eq("abc", "ab")
     assert !auth.token_eq("", "a")
+    assert auth.token_eq("", "")
 }
 
 test "signer and verifier are caller-supplied, so web needs no crypto of its own" {

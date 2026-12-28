@@ -123,6 +123,14 @@ One `http.App` layer driven by `http.call` with no socket, composing all three m
 - A replay answers `422` with `"code":"challenge"` (single use), and a live challenge without a
   session cookie answers `422` with `"code":"session"`.
 
+## Verified consumption
+
+`v0.2.0` was fetched as `.Git { url: ..., tag: "v0.2.0" }` from a separate package (not a workspace
+member), with grants rooted at `web` as printed by `blood pkg add`; a consumer `http.App` using
+`render_page`, `session.Store` and `MemStore` passed `blood check` and `blood test`. See
+[`consumers.md`](consumers.md) for the manifest shape that works — `via` starts at `web`, not
+`http`.
+
 ## Not planned
 
 Second router, second SSE writer, own cookie jar, template language, own HTML escaping, key

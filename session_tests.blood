@@ -22,6 +22,12 @@ test "CookieConfig reads, sets and clears the session cookie" {
 
     // An id that is not cookie-safe is refused, never injected into the header.
     assert c.set_cookie("a1; evil=1", Option.None) is .None
+    assert c.set_cookie("a1\r\nSet-Cookie: evil=1", Option.None) is .None
+    // SameSite=None without Secure is refused by pkg/http, so it never reaches a header.
+    let insecure_none = session.CookieConfig { secure: false, same_site: http.SameSite.None }
+    assert insecure_none.set_cookie("a1", Option.None) is .None
+    // RFC 6265 quoted values are unquoted on read.
+    assert c.read("sid=\"a1\"") == Option.Some("a1")
     let lax = session.CookieConfig { secure: false, http_only: false, same_site: http.SameSite.Strict }
     assert (lax.set_cookie("a1", Option.None) ?? "") == "sid=a1; Path=/; SameSite=Strict"
 }
